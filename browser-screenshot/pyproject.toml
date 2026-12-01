@@ -1,0 +1,8 @@
+[project]
+name = "pi-browser-screenshot"
+version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = ["playwright==1.65.3"]
+
+[tool.uv]
+package = false

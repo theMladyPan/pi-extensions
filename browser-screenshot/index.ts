@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,9 +7,10 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const RUNNER_SCRIPT = path.join(__dirname, "runner.py");
+import { readRunnerResult, runProcess } from "./invoke-runner.mjs";
+
+const PROJECT_DIR = fileURLToPath(new URL(".", import.meta.url));
+const RUNNER_SCRIPT = path.join(PROJECT_DIR, "runner.py");
 
 const ActionSchema = Type.Object({
 	action: StringEnum(["goto", "click", "fill", "press", "wait_for", "wait", "click_xy", "set_input_files"] as const, {
@@ -51,7 +51,6 @@ const BrowserScreenshotParameters = Type.Object({
 
 interface RunnerOutput {
 	ok: boolean;
-	output_path: string;
 	failed_action_index?: number | null;
 	failed_action?: string | null;
 	error?: string | null;
@@ -63,9 +62,10 @@ export default function (pi: ExtensionAPI) {
 		name: "browser_screenshot",
 		label: "Browser Screenshot",
 		description:
-			"Execute a batch of sequential browser actions in an isolated headless Chrome session and return exactly one final screenshot inline.",
+			"Execute a batch of sequential actions in headless Chrome with a fresh browser profile and return one final screenshot inline.",
 		parameters: BrowserScreenshotParameters,
 		async execute(_toolCallId, params, signal, onUpdate) {
+			if (signal?.aborted) throw new Error("Browser session aborted.");
 			const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-browser-"));
 			const screenshotPath = path.join(tmpDir, "screenshot.png");
 
@@ -82,106 +82,19 @@ export default function (pi: ExtensionAPI) {
 					overall_timeout_ms: 30000,
 				};
 
-				const runnerProcess = spawn("uv", ["run", "--with", "playwright", "python3", RUNNER_SCRIPT], {
-					stdio: ["pipe", "pipe", "pipe"],
-				});
-
-				let stdoutData = "";
-				let stderrData = "";
-				let timedOut = false;
-
-				runnerProcess.stdout.on("data", (chunk: Buffer) => {
-					stdoutData += chunk.toString();
-				});
-
-				runnerProcess.stderr.on("data", (chunk: Buffer) => {
-					stderrData += chunk.toString();
-				});
-
-				// Swallow EPIPE / stream errors if uv/python exits before stdin is drained
-				runnerProcess.stdin.on("error", () => {});
-
-				const watchdogTimer = setTimeout(() => {
-					timedOut = true;
-					runnerProcess.kill("SIGTERM");
-					setTimeout(() => {
-						if (!runnerProcess.killed) {
-							runnerProcess.kill("SIGKILL");
-						}
-					}, 2000).unref();
-				}, 35000);
-
-				const abortHandler = () => {
-					runnerProcess.kill("SIGTERM");
-					setTimeout(() => {
-						if (!runnerProcess.killed) {
-							runnerProcess.kill("SIGKILL");
-						}
-					}, 2000).unref();
-				};
-
-				if (signal) {
-					signal.addEventListener("abort", abortHandler, { once: true });
-				}
-
-				try {
-					runnerProcess.stdin.write(JSON.stringify(runnerPayload));
-					runnerProcess.stdin.end();
-				} catch {
-					// Catch sync write failure if process immediately exited
-				}
-
-				const exitCode = await new Promise<number | null>((resolve) => {
-					runnerProcess.on("close", resolve);
-					runnerProcess.on("error", () => resolve(1));
-				});
-
-				clearTimeout(watchdogTimer);
-
-				if (signal) {
-					signal.removeEventListener("abort", abortHandler);
-				}
-
-				if (timedOut) {
-					throw new Error("Browser session timed out after 35 seconds (watchdog limit exceeded).");
-				}
-
-				if (signal?.aborted) {
-					throw new Error("Browser session aborted.");
-				}
-
-				let parsedResult: RunnerOutput | null = null;
-				try {
-					parsedResult = JSON.parse(stdoutData.trim()) as RunnerOutput;
-				} catch {
-					// Runner crashed before emitting JSON
-				}
-
-				if (!parsedResult && exitCode !== 0) {
-					throw new Error(`Browser runner failed: ${stderrData || stdoutData || "Unknown process failure"}`);
-				}
-
-				let imageBase64: string | null = null;
-				try {
-					const imgBuffer = await fs.readFile(screenshotPath);
-					if (imgBuffer.length > 0) {
-						imageBase64 = imgBuffer.toString("base64");
-					}
-				} catch {
-					// Screenshot file may not exist if launch crashed completely
-				}
-
-				if (!imageBase64 && !parsedResult?.ok) {
-					throw new Error(
-						`Browser execution failed before capturing screenshot: ${parsedResult?.error || stderrData || "No screenshot generated"}`,
-					);
-				}
+				const processResult = await runProcess(
+					"uv", ["run", "--project", PROJECT_DIR, "--locked", "--", "python", RUNNER_SCRIPT],
+					JSON.stringify(runnerPayload), { signal },
+				);
+				const { result: parsedResult, imageBase64 }: { result: RunnerOutput; imageBase64: string } =
+					await readRunnerResult(processResult, screenshotPath);
+				if (signal?.aborted) throw new Error("Browser session aborted.");
 
 				const content: Array<
 					{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
 				> = [];
 
-				if (parsedResult && !parsedResult.ok) {
+				if (!parsedResult.ok) {
 					const errHeader = `Action #${parsedResult.failed_action_index} (${parsedResult.failed_action}) failed: ${parsedResult.error}`;
 					content.push({ type: "text", text: errHeader });
 				} else {
@@ -195,18 +108,12 @@ export default function (pi: ExtensionAPI) {
 					});
 				}
 
-				if (imageBase64) {
-					content.push({
-						type: "image",
-						data: imageBase64,
-						mimeType: "image/png",
-					});
-				}
+				content.push({ type: "image", data: imageBase64, mimeType: "image/png" });
 
 				return {
 					content,
 					details: {
-						ok: parsedResult?.ok ?? false,
+						ok: parsedResult.ok,
 						failed_action_index: parsedResult?.failed_action_index ?? null,
 						failed_action: parsedResult?.failed_action ?? null,
 						error: parsedResult?.error ?? null,
