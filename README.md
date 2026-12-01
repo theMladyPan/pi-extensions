@@ -20,6 +20,18 @@ git -C "$HOME/.pi/agent/extensions" pull --ff-only
 
 Restart Pi or run `/reload` after syncing.
 
+### Browser Screenshot
+
+The `browser_screenshot` tool needs `uv` and the full Chromium build that matches the locked
+Playwright version. From the extensions checkout, run on first setup and after a Playwright upgrade:
+
+```bash
+uv run --project browser-screenshot --locked playwright install --no-shell chromium
+```
+
+This installs Chromium in Playwright’s cache, not inside Pi. The full build is required to render
+PDFs. Each tool call uses a fresh browser profile, not a security sandbox.
+
 ## Sync
 
 ```bash
@@ -41,7 +53,8 @@ git push
 Run the relevant test before publishing:
 
 ```bash
-(cd browser-screenshot && uv run test_runner.py)
+uv run --project browser-screenshot --locked python browser-screenshot/test_runner.py
+node --test browser-screenshot/test_invoke-runner.mjs
 (cd mdrender && node test/test_runner.mjs)
 pi --list-models >/dev/null
 ```

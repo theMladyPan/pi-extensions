@@ -1,9 +1,3 @@
-# /// script
-# requires-python = ">=3.10"
-# dependencies = [
-#     "playwright",
-# ]
-# ///
 """One-shot browser runner executing sequential actions and capturing screenshot."""
 
 from __future__ import annotations
@@ -13,6 +7,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from playwright.sync_api import BrowserContext, ConsoleMessage, Page, sync_playwright
@@ -298,8 +293,16 @@ def run_browser_session(runner_input: RunnerInput) -> RunnerResult:
         if len(console_logs) < MAX_CONSOLE_ENTRIES:
             console_logs.append(f"[pageerror] {str(err)}")
 
-    with tempfile.TemporaryDirectory() as user_data_dir:
+    # The caller also owns this directory, so aborts that bypass Python cleanup
+    # do not leave a browser profile behind.
+    output_dir = Path(runner_input.output_path).resolve().parent
+    with tempfile.TemporaryDirectory(dir=output_dir) as user_data_dir:
         with sync_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                raise RuntimeError(
+                    "Playwright Chromium is not installed. From the Pi extensions directory run: "
+                    "uv run --project browser-screenshot --locked playwright install --no-shell chromium"
+                )
             context: BrowserContext = pw.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 # Full Chrome build: the headless shell lacks the PDF viewer, so
@@ -334,7 +337,7 @@ def run_browser_session(runner_input: RunnerInput) -> RunnerResult:
 
                     effective_timeout_ms = min(
                         runner_input.action_timeout_ms,
-                        int(remaining_sec * 1000),
+                        max(1, int(remaining_sec * 1000)),  # Playwright treats 0 as no timeout.
                     )
 
                     if act.action == "wait":

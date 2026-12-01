@@ -1,9 +1,3 @@
-# /// script
-# requires-python = ">=3.10"
-# dependencies = [
-#     "playwright",
-# ]
-# ///
 """Unit and smoke tests for the browser screenshot runner."""
 
 from __future__ import annotations
